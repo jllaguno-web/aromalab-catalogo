@@ -193,7 +193,7 @@
           onclick="switchCatalogSection('decants')"
           class="px-3 py-1.5 rounded-lg text-xs font-semibold transition whitespace-nowrap flex items-center gap-1.5 bg-obsidian text-pure cursor-pointer"
         >
-          <span>Decants 5ml</span>
+          <span>Decants</span>
           <span id="count-decants" class="text-[10px] px-1.5 py-0.2 rounded-full bg-pure/20 text-pure">0</span>
         </button>
 
@@ -293,8 +293,8 @@
 
   <!-- Contenido principal de las 3 secciones -->
   <main class="max-w-7xl mx-auto w-full px-3 sm:px-6 lg:px-8 pt-2 pb-14 flex-1">
-    <!-- Pestaña 1: Decants 5 ml -->
-    <section id="section-decants" aria-label="Decants 5 ml">
+    <!-- Pestaña 1: Decants 5 mL / 10 mL -->
+    <section id="section-decants" aria-label="Decants 5 y 10 mL">
       <div id="decantsGrid" class="grid grid-cols-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3 sm:gap-5"></div>
     </section>
 
@@ -516,10 +516,10 @@
       `https://docs.google.com/spreadsheets/d/${SHEET_ID}/gviz/tq?tqx=out:${format}&sheet=${encodeURIComponent(sheetName)}`;
 
     const CACHE_KEYS = {
-      decants: 'aromalab_gh_decants_v1',
+      decants: 'aromalab_gh_decants_v2',
       bottles: 'aromalab_gh_bottles_v1',
       sets: 'aromalab_gh_sets_v1',
-      cart: 'aromalab_gh_cart_v1'
+      cart: 'aromalab_gh_cart_v2'
     };
 
     // =========================================================================
@@ -652,7 +652,7 @@
     let bottlesCatalog = [];
     let setsCatalog = [];
     let cartItems = [];
-
+    const selectedDecantMl = {}; // Mapa por ID de decant: '5ml' | '10ml'
     const filterState = {
       search: '',
       gender: 'ALL',
@@ -863,17 +863,21 @@
       }
 
       const csvRes = await fetch(`${buildGvizUrl(sheetName, 'csv')}&_=${Date.now()}`, { cache: 'no-store' });
-      if (!csvRes.ok) throw new Error(`CSV HTTP ${csvRes.status}`);
+      if (!csvRes.ok) throw new Error(`HTTP CSV ${csvRes.status}`);
       return parseCsvStrict(await csvRes.text());
     }
 
     // =========================================================================
-    // 6. NORMALIZACIÓN (DECANTS 5 ML, BOTELLAS Y SETS)
+    // 6. NORMALIZACIÓN (DECANTS 5 ML / 10 ML, BOTELLAS Y SETS)
     // =========================================================================
     function normalizeDecantRecord(raw, idx) {
       const baseP5 = parseStrictPrice(raw.p5 ?? raw.precio_5ml ?? raw['5ml']);
       const sheetMarkupP5 = parseStrictPrice(raw.p5_10 ?? raw.precio_5ml_10 ?? raw.venta_5ml);
       const p5 = sheetMarkupP5 ?? (baseP5 !== null ? Math.round(baseP5 * 1.1) : null);
+
+      const baseP10 = parseStrictPrice(raw.p10 ?? raw.precio_10ml ?? raw['10ml']);
+      const sheetMarkupP10 = parseStrictPrice(raw.p10_10 ?? raw.precio_10ml_10 ?? raw.venta_10ml);
+      const p10 = sheetMarkupP10 ?? (baseP10 !== null ? Math.round(baseP10 * 1.1) : null);
 
       return {
         id: String(raw.id ?? idx + 1).trim(),
@@ -881,6 +885,7 @@
         marca: String(raw.marca ?? raw.casa ?? 'AromaLab').trim(),
         genero: normalizeGenderLabel(raw.genero ?? raw.género ?? 'Unisex'),
         p5,
+        p10,
         familia: String(raw.familia ?? raw.familia_olfativa ?? 'Perfumería').trim() || 'Perfumería',
         notas: String(raw.notas ?? raw.notas_olfativas ?? '').trim(),
         clima: String(raw.clima ?? '').trim(),
@@ -1001,12 +1006,14 @@
       for (const item of cartItems) {
         if (item.kind === 'decant') {
           const found = decantsCatalog.find((d) => String(d.id) === String(item.id));
-          if (!found || found.disponible !== 'SI' || found.p5 === null) {
+          const is10 = item.ml === 10 || String(item.uid || '').endsWith('_10ml');
+          const livePrice = is10 ? found?.p10 : found?.p5;
+          if (!found || found.disponible !== 'SI' || livePrice === null || livePrice === undefined) {
             changed = true;
             continue;
           }
-          if (item.unitPrice !== found.p5 || item.name !== found.nombre) {
-            item.unitPrice = found.p5;
+          if (item.unitPrice !== livePrice || item.name !== found.nombre) {
+            item.unitPrice = livePrice;
             item.name = found.nombre;
             changed = true;
           }
@@ -1025,17 +1032,13 @@
           next.push(item);
         } else if (item.kind === 'set') {
           const found = setsCatalog.find((s) => String(s.id) === String(item.id));
-          if (!found || found.disponible !== 'SI' || !(found.precio_total > 0)) {
+          if (!found || found.disponible !== 'SI' || !found.precio_total) {
             changed = true;
             continue;
           }
           if (item.unitPrice !== found.precio_total || item.name !== found.nombre) {
             item.unitPrice = found.precio_total;
             item.name = found.nombre;
-            item.meta = {
-              presentacion: found.presentacion,
-              fragrances: [found.fragancia_1, found.fragancia_2, found.fragancia_3].filter(Boolean)
-            };
             changed = true;
           }
           next.push(item);
@@ -1051,47 +1054,52 @@
     }
 
     // =========================================================================
-    // 8. NAVEGACIÓN, BÚSQUEDA Y FILTROS COMBINADOS
+    // 8. NAVEGACIÓN, FILTROS Y ORDENAMIENTO
     // =========================================================================
     function switchCatalogSection(section) {
       if (!['decants', 'bottles', 'sets'].includes(section)) return;
       activeSection = section;
 
-      const map = [
-        ['decants', 'tab-decants', 'count-decants', 'section-decants'],
-        ['bottles', 'tab-bottles', 'count-bottles', 'section-bottles'],
-        ['sets', 'tab-sets', 'count-sets', 'section-sets']
-      ];
+      ['decants', 'bottles', 'sets'].forEach((sec) => {
+        const tab = document.getElementById(`tab-${sec}`);
+        const count = document.getElementById(`count-${sec}`);
+        const panel = document.getElementById(`section-${sec}`);
+        const isActive = sec === section;
 
-      map.forEach(([key, tabId, countId, secId]) => {
-        const active = key === activeSection;
-        const tab = document.getElementById(tabId);
-        const cnt = document.getElementById(countId);
-        const sec = document.getElementById(secId);
-
+        if (panel) panel.classList.toggle('hidden', !isActive);
         if (tab) {
-          tab.className = active
+          tab.className = isActive
             ? 'px-3 py-1.5 rounded-lg text-xs font-semibold transition whitespace-nowrap flex items-center gap-1.5 bg-obsidian text-pure cursor-pointer'
             : 'px-3 py-1.5 rounded-lg text-xs font-medium transition whitespace-nowrap flex items-center gap-1.5 bg-pure text-charcoal border border-stone hover:border-obsidian cursor-pointer';
         }
-        if (cnt) {
-          cnt.className = active
+        if (count) {
+          count.className = isActive
             ? 'text-[10px] px-1.5 py-0.2 rounded-full bg-pure/20 text-pure'
             : 'text-[10px] px-1.5 py-0.2 rounded-full bg-cream text-charcoal border border-stone';
         }
-        sec?.classList.toggle('hidden', !active);
       });
 
       renderFilterControls();
       renderActiveSection();
     }
 
+    function updateTabCounts() {
+      const decEl = document.getElementById('count-decants');
+      const botEl = document.getElementById('count-bottles');
+      const setEl = document.getElementById('count-sets');
+      if (decEl) decEl.textContent = String(decantsCatalog.length);
+      if (botEl) botEl.textContent = String(bottlesCatalog.length);
+      if (setEl) setEl.textContent = String(setsCatalog.length);
+    }
+
     function handleSearchInput() {
       const input = document.getElementById('searchInput');
       const clearBtn = document.getElementById('clearSearchBtn');
       filterState.search = String(input?.value ?? '').trim().toLowerCase();
-      clearBtn?.classList.toggle('hidden', !filterState.search);
-      clearBtn?.classList.toggle('flex', Boolean(filterState.search));
+      if (clearBtn) {
+        clearBtn.classList.toggle('hidden', !filterState.search);
+        clearBtn.classList.toggle('flex', Boolean(filterState.search));
+      }
       renderActiveSection();
     }
 
@@ -1125,74 +1133,107 @@
       filterState.sort = 'relevance';
 
       const input = document.getElementById('searchInput');
+      const clearBtn = document.getElementById('clearSearchBtn');
       const sortEl = document.getElementById('sortSelect');
       if (input) input.value = '';
+      if (clearBtn) {
+        clearBtn.classList.add('hidden');
+        clearBtn.classList.remove('flex');
+      }
       if (sortEl) sortEl.value = 'relevance';
-      document.getElementById('clearSearchBtn')?.classList.add('hidden');
-      document.getElementById('clearSearchBtn')?.classList.remove('flex');
 
       renderFilterControls();
       renderActiveSection();
     }
 
     function renderFilterControls() {
-      const pillsEl = document.getElementById('genderPills');
-      const secEl = document.getElementById('secondaryFilters');
-      if (!pillsEl || !secEl) return;
+      const pills = document.getElementById('genderPills');
+      const sec = document.getElementById('secondaryFilters');
+      if (!pills || !sec) return;
+
+      const genders = [
+        { key: 'ALL', label: 'Todos' },
+        { key: 'Hombre', label: 'Hombre' },
+        { key: 'Dama', label: 'Dama' },
+        { key: 'Unisex', label: 'Unisex' }
+      ];
 
       if (activeSection === 'sets') {
-        pillsEl.innerHTML = '';
-        const profiles = [...new Set(setsCatalog.map((s) => s.categoria).filter(Boolean))];
-        secEl.innerHTML = `
-          <select id="setProfileSelect" onchange="handleFilterChange()" aria-label="Filtrar perfil de set" class="px-3 py-1.5 rounded-xl bg-cream border border-stone text-xs font-medium text-obsidian focus:outline-none focus:border-obsidian cursor-pointer">
-            <option value="ALL">Perfil: Todos</option>
-            ${profiles.map((p) => `<option value="${escapeHtml(p)}" ${filterState.setProfile === p ? 'selected' : ''}>${escapeHtml(p)}</option>`).join('')}
+        pills.innerHTML = '';
+        const profiles = ['ALL', ...new Set(setsCatalog.map((s) => s.categoria).filter(Boolean))];
+        sec.innerHTML = `
+          <select
+            id="setProfileSelect"
+            onchange="handleFilterChange()"
+            aria-label="Filtrar por perfil de set"
+            class="px-3 py-1.5 rounded-xl bg-cream border border-stone text-xs font-medium text-obsidian focus:outline-none focus:border-obsidian cursor-pointer"
+          >
+            ${profiles
+              .map(
+                (p) =>
+                  `<option value="${escapeHtml(p)}" ${filterState.setProfile === p ? 'selected' : ''}>${
+                    p === 'ALL' ? 'Perfil: Todos' : escapeHtml(p)
+                  }</option>`
+              )
+              .join('')}
           </select>
         `;
         return;
       }
 
-      const genders = ['ALL', 'Hombre', 'Dama', 'Unisex'];
-      const labels = { ALL: 'Todos', Hombre: 'Hombre', Dama: 'Dama', Unisex: 'Unisex' };
-
-      pillsEl.innerHTML = genders
+      pills.innerHTML = genders
         .map((g) => {
-          const active = filterState.gender === g;
+          const active = filterState.gender === g.key;
           return `
             <button
               type="button"
-              onclick="setGenderFilter('${g}')"
-              class="px-3 py-1.5 rounded-full text-xs font-medium transition whitespace-nowrap cursor-pointer ${
-                active ? 'bg-obsidian text-pure' : 'bg-cream text-charcoal border border-stone hover:border-obsidian'
+              onclick="setGenderFilter('${g.key}')"
+              class="px-3 py-1 rounded-full text-xs font-medium whitespace-nowrap transition cursor-pointer border ${
+                active
+                  ? 'bg-obsidian text-pure border-obsidian'
+                  : 'bg-cream text-charcoal border-stone hover:border-obsidian'
               }"
             >
-              ${labels[g]}
+              ${g.label}
             </button>
           `;
         })
         .join('');
 
-      const source = activeSection === 'decants' ? decantsCatalog : bottlesCatalog;
-      const families = [...new Set(source.map((x) => x.familia).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'es'));
+      const sourceList = activeSection === 'decants' ? decantsCatalog : bottlesCatalog;
+      const families = ['ALL', ...new Set(sourceList.map((i) => i.familia).filter(Boolean))].sort((a, b) =>
+        a === 'ALL' ? -1 : b === 'ALL' ? 1 : a.localeCompare(b, 'es')
+      );
 
-      secEl.innerHTML = `
-        <select id="familySelect" onchange="handleFilterChange()" aria-label="Filtrar por familia olfativa" class="px-3 py-1.5 rounded-xl bg-cream border border-stone text-xs font-medium text-obsidian focus:outline-none focus:border-obsidian cursor-pointer">
-          <option value="ALL">Familia: Todas</option>
-          ${families.map((f) => `<option value="${escapeHtml(f)}" ${filterState.family === f ? 'selected' : ''}>${escapeHtml(f)}</option>`).join('')}
+      sec.innerHTML = `
+        <select
+          id="familySelect"
+          onchange="handleFilterChange()"
+          aria-label="Filtrar por familia olfativa"
+          class="px-3 py-1.5 rounded-xl bg-cream border border-stone text-xs font-medium text-obsidian focus:outline-none focus:border-obsidian cursor-pointer max-w-[200px]"
+        >
+          ${families
+            .map(
+              (f) =>
+                `<option value="${escapeHtml(f)}" ${filterState.family === f ? 'selected' : ''}>${
+                  f === 'ALL' ? 'Familia: Todas' : escapeHtml(f)
+                }</option>`
+            )
+            .join('')}
         </select>
       `;
     }
 
-    function applySort(list, priceGetter) {
-      const copy = [...list];
+    function applySort(items, priceGetter) {
+      const list = [...items];
       if (filterState.sort === 'price_asc') {
-        copy.sort((a, b) => (priceGetter(a) ?? Number.MAX_SAFE_INTEGER) - (priceGetter(b) ?? Number.MAX_SAFE_INTEGER));
+        list.sort((a, b) => (priceGetter(a) ?? 999999) - (priceGetter(b) ?? 999999));
       } else if (filterState.sort === 'price_desc') {
-        copy.sort((a, b) => (priceGetter(b) ?? -1) - (priceGetter(a) ?? -1));
+        list.sort((a, b) => (priceGetter(b) ?? -1) - (priceGetter(a) ?? -1));
       } else if (filterState.sort === 'alpha_asc') {
-        copy.sort((a, b) => String(a.nombre).localeCompare(String(b.nombre), 'es'));
+        list.sort((a, b) => String(a.nombre).localeCompare(String(b.nombre), 'es'));
       }
-      return copy;
+      return list;
     }
 
     function getFilteredDecants() {
@@ -1200,13 +1241,15 @@
       const filtered = decantsCatalog.filter((d) => {
         if (filterState.gender !== 'ALL' && d.genero !== filterState.gender) return false;
         if (filterState.family !== 'ALL' && d.familia !== filterState.family) return false;
-        if (q) {
-          const hay = `${d.id} ${d.nombre} ${d.marca} ${d.familia} ${d.notas} ${d.clima} ${d.ocasion}`.toLowerCase();
-          if (!hay.includes(q)) return false;
-        }
-        return true;
+        if (!q) return true;
+        const hay = `${d.id} ${d.nombre} ${d.marca} ${d.genero} ${d.familia} ${d.notas} ${d.clima} ${d.ocasion}`.toLowerCase();
+        return hay.includes(q);
       });
-      return applySort(filtered, (d) => d.p5);
+
+      return applySort(filtered, (d) => {
+        const ml = selectedDecantMl[String(d.id)] || '5ml';
+        return ml === '10ml' && d.p10 !== null ? d.p10 : d.p5;
+      });
     }
 
     function getFilteredBottles() {
@@ -1214,12 +1257,11 @@
       const filtered = bottlesCatalog.filter((b) => {
         if (filterState.gender !== 'ALL' && b.genero !== filterState.gender) return false;
         if (filterState.family !== 'ALL' && b.familia !== filterState.family) return false;
-        if (q) {
-          const hay = `${b.id} ${b.nombre} ${b.marca} ${b.familia} ${b.notas} ${b.presentacion_ml}`.toLowerCase();
-          if (!hay.includes(q)) return false;
-        }
-        return true;
+        if (!q) return true;
+        const hay = `${b.id} ${b.nombre} ${b.marca} ${b.genero} ${b.familia} ${b.notas} ${b.presentacion_ml}`.toLowerCase();
+        return hay.includes(q);
       });
+
       return applySort(filtered, (b) => b.precio);
     }
 
@@ -1227,60 +1269,49 @@
       const q = filterState.search;
       const filtered = setsCatalog.filter((s) => {
         if (filterState.setProfile !== 'ALL' && s.categoria !== filterState.setProfile) return false;
-        if (q) {
-          const hay = `${s.id} ${s.nombre} ${s.categoria} ${s.descripcion} ${s.fragancia_1} ${s.fragancia_2} ${s.fragancia_3}`.toLowerCase();
-          if (!hay.includes(q)) return false;
-        }
-        return true;
+        if (!q) return true;
+        const hay = `${s.id} ${s.nombre} ${s.categoria} ${s.descripcion} ${s.fragancia_1} ${s.fragancia_2} ${s.fragancia_3}`.toLowerCase();
+        return hay.includes(q);
       });
+
       return applySort(filtered, (s) => s.precio_total);
     }
 
     // =========================================================================
-    // 9. SKELETONS Y RENDERIZADO DE TARJETAS
+    // 9. RENDERIZADO DE GRIDS Y ESQUELETOS DE CARGA
     // =========================================================================
-    function renderSkeletonsIfEmpty() {
-      if (!decantsCatalog.length) {
-        const g = document.getElementById('decantsGrid');
-        if (g) {
-          g.innerHTML = Array.from({ length: 8 })
-            .map(
-              () => `
-                <div class="bg-pure border border-stone rounded-2xl overflow-hidden skeleton-pulse">
-                  <div class="aspect-square bg-cream"></div>
-                  <div class="p-3 space-y-2">
-                    <div class="h-3 bg-cream rounded w-1/2"></div>
-                    <div class="h-4 bg-cream rounded w-4/5"></div>
-                    <div class="h-8 bg-cream rounded-xl w-full mt-2"></div>
-                  </div>
-                </div>
-              `
-            )
-            .join('');
-        }
-      }
-    }
-
-    function updateTabCounts() {
-      const cDec = document.getElementById('count-decants');
-      const cBot = document.getElementById('count-bottles');
-      const cSet = document.getElementById('count-sets');
-      if (cDec) cDec.textContent = String(decantsCatalog.length);
-      if (cBot) cBot.textContent = String(bottlesCatalog.length);
-      if (cSet) cSet.textContent = String(setsCatalog.length);
-    }
-
-    function fallbackEmblemHtml(brand, title) {
+    function fallbackEmblemHtml(brand, name) {
       return `
-        <div class="flex flex-col items-center justify-center text-center text-slate px-2">
-          <svg class="w-7 h-7 text-charcoal/50 mb-1.5" viewBox="0 0 36 32" fill="none" aria-hidden="true">
+        <div class="w-full h-full flex flex-col items-center justify-center text-center p-2 select-none">
+          <svg class="w-8 h-8 text-obsidian/30 mb-1.5" viewBox="0 0 36 32" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
             <path d="M5.5 26.5L15.2 12.2L20.1 19.6L16.2 25.3C15.8 26 15.1 26.5 14.3 26.5H5.5Z" fill="currentColor" />
             <path d="M15.6 6.8C16.1 6.1 16.9 5.5 17.8 5.5H21.2L31.4 26.5H23.2C22.4 26.5 21.7 26 21.3 25.3L15.6 14.2V6.8Z" fill="currentColor" />
           </svg>
-          <span class="text-[10px] font-semibold uppercase tracking-wider text-charcoal/70 line-clamp-1">${escapeHtml(brand)}</span>
-          <span class="text-[10px] text-slate line-clamp-1">${escapeHtml(title)}</span>
+          <span class="text-[9px] uppercase tracking-widest text-slate font-medium truncate max-w-full">${escapeHtml(brand || 'AromaLab')}</span>
+          <span class="text-[10px] font-semibold text-charcoal/70 line-clamp-2 leading-tight mt-0.5">${escapeHtml(name || '')}</span>
         </div>
       `;
+    }
+
+    function renderSkeletonsIfEmpty() {
+      const decGrid = document.getElementById('decantsGrid');
+      if (decGrid && !decantsCatalog.length) {
+        decGrid.innerHTML = Array.from({ length: 8 })
+          .map(
+            () => `
+              <div class="bg-pure border border-stone rounded-2xl overflow-hidden skeleton-pulse">
+                <div class="aspect-square bg-stone/40"></div>
+                <div class="p-3 space-y-2">
+                  <div class="h-2.5 w-16 bg-stone/60 rounded"></div>
+                  <div class="h-3.5 w-3/4 bg-stone/60 rounded"></div>
+                  <div class="h-2.5 w-1/2 bg-stone/40 rounded"></div>
+                  <div class="h-7 w-full bg-stone/40 rounded-lg mt-2"></div>
+                </div>
+              </div>
+            `
+          )
+          .join('');
+      }
     }
 
     function renderActiveSection() {
@@ -1290,14 +1321,13 @@
       if (activeSection === 'decants') {
         const list = getFilteredDecants();
         if (isSyncing && !decantsCatalog.length) {
-          renderSkeletonsIfEmpty();
           emptyEl?.classList.add('hidden');
-          if (summaryEl) summaryEl.textContent = 'Sincronizando decants de 5 ml...';
+          if (summaryEl) summaryEl.textContent = 'Sincronizando decants...';
           return;
         }
         renderDecantsGrid(list);
         emptyEl?.classList.toggle('hidden', list.length > 0);
-        if (summaryEl) summaryEl.textContent = `${list.length} de ${decantsCatalog.length} decants (5 ml)`;
+        if (summaryEl) summaryEl.textContent = `${list.length} de ${decantsCatalog.length} decants (5 / 10 mL)`;
       } else if (activeSection === 'bottles') {
         const list = getFilteredBottles();
         renderBottlesGrid(list);
@@ -1307,8 +1337,13 @@
         const list = getFilteredSets();
         renderSetsGrid(list);
         emptyEl?.classList.toggle('hidden', list.length > 0);
-        if (summaryEl) summaryEl.textContent = `${list.length} de ${setsCatalog.length} sets (15 ml · 3 × 5 ml)`;
+        if (summaryEl) summaryEl.textContent = `${list.length} de ${setsCatalog.length} sets de descubrimiento`;
       }
+    }
+
+    function setDecantPresentation(id, ml) {
+      selectedDecantMl[String(id)] = ml === '10ml' ? '10ml' : '5ml';
+      renderActiveSection();
     }
 
     function renderDecantsGrid(items) {
@@ -1317,7 +1352,14 @@
 
       grid.innerHTML = items
         .map((d) => {
-          const avail = d.disponible === 'SI' && d.p5 !== null;
+          const has5 = d.p5 !== null;
+          const has10 = d.p10 !== null;
+          const avail = d.disponible === 'SI' && (has5 || has10);
+          let activeMl = selectedDecantMl[String(d.id)] || '5ml';
+          if (activeMl === '10ml' && !has10 && has5) activeMl = '5ml';
+          if (activeMl === '5ml' && !has5 && has10) activeMl = '10ml';
+          const activePrice = activeMl === '10ml' ? d.p10 : d.p5;
+
           return `
             <article class="bg-pure border border-stone rounded-2xl overflow-hidden flex flex-col justify-between shadow-2xs hover:border-charcoal transition">
               <div>
@@ -1341,7 +1383,7 @@
                   <span class="absolute top-2 left-2 px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
                     avail ? 'bg-obsidian text-pure border-obsidian' : 'bg-pure text-slate border-stone'
                   }">
-                    ${avail ? '5 ml' : 'Agotado'}
+                    ${avail ? `${activeMl === '10ml' ? '10 mL' : '5 mL'}` : 'Agotado'}
                   </span>
                 </div>
 
@@ -1354,17 +1396,45 @@
                     ${escapeHtml(d.nombre)}
                   </h2>
                   <div class="text-[10px] text-charcoal/75 truncate">${escapeHtml(d.familia)} · ${escapeHtml(d.genero)}</div>
+
+                  <!-- Selector 5 mL / 10 mL -->
+                  <div class="grid grid-cols-2 gap-1 pt-1">
+                    <button
+                      type="button"
+                      onclick="setDecantPresentation('${escapeHtml(d.id)}', '5ml')"
+                      ${has5 && d.disponible === 'SI' ? '' : 'disabled'}
+                      class="py-1 rounded-lg text-[10px] font-semibold border transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                        activeMl === '5ml'
+                          ? 'bg-obsidian text-pure border-obsidian'
+                          : 'bg-cream text-charcoal border-stone hover:border-obsidian'
+                      }"
+                    >
+                      5 mL
+                    </button>
+                    <button
+                      type="button"
+                      onclick="setDecantPresentation('${escapeHtml(d.id)}', '10ml')"
+                      ${has10 && d.disponible === 'SI' ? '' : 'disabled'}
+                      class="py-1 rounded-lg text-[10px] font-semibold border transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                        activeMl === '10ml'
+                          ? 'bg-obsidian text-pure border-obsidian'
+                          : 'bg-cream text-charcoal border-stone hover:border-obsidian'
+                      }"
+                    >
+                      10 mL
+                    </button>
+                  </div>
                 </div>
               </div>
 
               <div class="px-3 pb-3 pt-2 border-t border-stone/60 flex items-center justify-between gap-2">
                 <div class="font-display font-bold text-xs sm:text-sm text-obsidian">
-                  ${d.p5 !== null ? formatMXN(d.p5) : 'Consultar'}
+                  ${activePrice !== null ? formatMXN(activePrice) : 'Consultar'}
                 </div>
                 <button
                   type="button"
-                  onclick="addDecantToCart('${escapeHtml(d.id)}')"
-                  ${avail ? '' : 'disabled'}
+                  onclick="addDecantToCart('${escapeHtml(d.id)}', ${activeMl === '10ml' ? 10 : 5})"
+                  ${avail && activePrice !== null ? '' : 'disabled'}
                   class="px-2.5 py-1.5 rounded-lg bg-obsidian text-pure text-[11px] font-semibold hover:bg-charcoal disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer"
                 >
                   ${avail ? 'Agregar' : 'Agotado'}
@@ -1400,17 +1470,16 @@
                           onerror="this.classList.add('hidden'); this.nextElementSibling.classList.remove('hidden');"
                           class="w-full h-full object-contain group-hover:scale-[1.03] transition-transform duration-200"
                         />
-                        <div class="hidden">${fallbackEmblemHtml(b.marca, b.presentacion_ml)}</div>`
-                      : fallbackEmblemHtml(b.marca, b.presentacion_ml)
+                        <div class="hidden">${fallbackEmblemHtml(b.marca, b.nombre)}</div>`
+                      : fallbackEmblemHtml(b.marca, b.nombre)
                   }
                   <span class="absolute top-2 left-2 px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
                     avail ? 'bg-obsidian text-pure border-obsidian' : 'bg-pure text-slate border-stone'
                   }">
-                    ${escapeHtml(b.presentacion_ml)}
+                    ${avail ? escapeHtml(b.condicion || 'Sellada') : 'Agotada'}
                   </span>
                 </div>
-
-                <div class="p-3 space-y-1.5">
+                <div class="p-3 space-y-1">
                   <div class="text-[10px] uppercase tracking-wider text-slate font-medium truncate">${escapeHtml(b.marca)}</div>
                   <h2
                     onclick="openBottleDetail('${escapeHtml(b.id)}')"
@@ -1418,21 +1487,18 @@
                   >
                     ${escapeHtml(b.nombre)}
                   </h2>
-                  <div class="text-[10px] text-charcoal/75 truncate">${escapeHtml(b.condicion)} · ${escapeHtml(b.genero)}</div>
+                  <div class="text-[10px] text-charcoal/75 truncate">${escapeHtml(b.presentacion_ml)} · ${escapeHtml(b.genero)}</div>
                 </div>
               </div>
-
               <div class="px-3 pb-3 pt-2 border-t border-stone/60 flex items-center justify-between gap-2">
-                <div class="font-display font-bold text-xs sm:text-sm text-obsidian">
-                  ${b.precio !== null ? formatMXN(b.precio) : 'Consultar'}
-                </div>
+                <div class="font-display font-bold text-xs sm:text-sm text-obsidian">${formatMXN(b.precio)}</div>
                 <button
                   type="button"
                   onclick="addBottleToCart('${escapeHtml(b.id)}')"
                   ${avail ? '' : 'disabled'}
                   class="px-2.5 py-1.5 rounded-lg bg-obsidian text-pure text-[11px] font-semibold hover:bg-charcoal disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer"
                 >
-                  ${avail ? 'Agregar' : 'Agotado'}
+                  ${avail ? 'Agregar' : 'Agotada'}
                 </button>
               </div>
             </article>
@@ -1448,68 +1514,54 @@
       grid.innerHTML = items
         .map((s) => {
           const avail = s.disponible === 'SI' && s.precio_total > 0;
-          const lines = [
-            { name: s.fragancia_1, price: s.precio_1 },
-            { name: s.fragancia_2, price: s.precio_2 },
-            { name: s.fragancia_3, price: s.precio_3 }
-          ].filter((x) => x.name);
-
           return `
-            <article class="bg-pure border border-stone rounded-2xl p-4 sm:p-5 flex flex-col justify-between shadow-2xs hover:border-charcoal transition">
-              <div class="space-y-3">
-                <div class="flex items-center justify-between gap-2">
-                  <span class="px-2.5 py-0.5 rounded-full bg-cream border border-stone text-[10px] font-semibold text-obsidian">
-                    ${escapeHtml(s.id)} · ${escapeHtml(s.presentacion)}
-                  </span>
-                  <span class="text-[11px] text-slate">${escapeHtml(s.categoria)}</span>
+            <article class="bg-pure border border-stone rounded-2xl p-4 flex flex-col justify-between shadow-2xs hover:border-charcoal transition space-y-3">
+              <div class="space-y-2.5">
+                <div class="flex items-start justify-between gap-2">
+                  <div>
+                    <span class="inline-block px-2 py-0.5 rounded-full bg-cream border border-stone text-[10px] font-semibold text-charcoal mb-1">
+                      ${escapeHtml(s.id)} · ${escapeHtml(s.categoria)}
+                    </span>
+                    <h2
+                      onclick="openSetDetail('${escapeHtml(s.id)}')"
+                      class="font-display font-bold text-sm sm:text-base text-obsidian cursor-pointer hover:underline underline-offset-2"
+                    >
+                      ${escapeHtml(s.nombre)}
+                    </h2>
+                  </div>
                 </div>
 
-                <div>
-                  <h2
-                    onclick="openSetDetail('${escapeHtml(s.id)}')"
-                    class="font-display font-bold text-sm sm:text-base text-obsidian cursor-pointer hover:underline underline-offset-2"
-                  >
-                    ${escapeHtml(s.nombre)}
-                  </h2>
-                  <p class="text-xs text-charcoal/80 mt-1">${escapeHtml(s.descripcion)}</p>
-                </div>
+                ${s.descripcion ? `<p class="text-xs text-charcoal/80 leading-relaxed">${escapeHtml(s.descripcion)}</p>` : ''}
 
-                <ul class="bg-cream border border-stone rounded-xl p-3 space-y-1.5 text-xs">
-                  ${lines
-                    .map(
-                      (fr) => `
-                        <li class="flex items-center justify-between gap-2 pt-1.5 border-t border-stone/60 first:border-t-0 first:pt-0">
-                          <span class="text-obsidian font-medium">${escapeHtml(fr.name)} <span class="text-slate font-normal">(5 ml)</span></span>
-                          <span class="font-semibold text-obsidian shrink-0">${fr.price > 0 ? formatMXN(fr.price) : '—'}</span>
-                        </li>
-                      `
-                    )
-                    .join('')}
-                </ul>
+                <div class="bg-cream border border-stone/80 rounded-xl divide-y divide-stone/60 text-xs">
+                  <div class="px-3 py-2 flex items-center justify-between gap-2">
+                    <span class="text-obsidian font-medium truncate">1. ${escapeHtml(s.fragancia_1)} <span class="text-slate">(5 ml)</span></span>
+                    <span class="text-charcoal font-semibold shrink-0">${formatMXN(s.precio_1)}</span>
+                  </div>
+                  <div class="px-3 py-2 flex items-center justify-between gap-2">
+                    <span class="text-obsidian font-medium truncate">2. ${escapeHtml(s.fragancia_2)} <span class="text-slate">(5 ml)</span></span>
+                    <span class="text-charcoal font-semibold shrink-0">${formatMXN(s.precio_2)}</span>
+                  </div>
+                  <div class="px-3 py-2 flex items-center justify-between gap-2">
+                    <span class="text-obsidian font-medium truncate">3. ${escapeHtml(s.fragancia_3)} <span class="text-slate">(5 ml)</span></span>
+                    <span class="text-charcoal font-semibold shrink-0">${formatMXN(s.precio_3)}</span>
+                  </div>
+                </div>
               </div>
 
-              <div class="mt-4 pt-3 border-t border-stone flex items-center justify-between gap-3">
+              <div class="pt-2 border-t border-stone/60 flex items-center justify-between gap-3">
                 <div>
-                  <div class="text-[10px] text-slate">Total 15 ml</div>
-                  <div class="font-display font-bold text-base sm:text-lg text-obsidian">${formatMXN(s.precio_total)}</div>
+                  <div class="text-[10px] text-slate">${escapeHtml(s.presentacion)}</div>
+                  <div class="font-display font-bold text-base text-obsidian">${formatMXN(s.precio_total)}</div>
                 </div>
-                <div class="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onclick="openSetDetail('${escapeHtml(s.id)}')"
-                    class="px-3 py-2 rounded-xl bg-cream border border-stone text-xs font-medium text-charcoal hover:border-obsidian cursor-pointer"
-                  >
-                    Detalle
-                  </button>
-                  <button
-                    type="button"
-                    onclick="addSetToCart('${escapeHtml(s.id)}')"
-                    ${avail ? '' : 'disabled'}
-                    class="px-3.5 py-2 rounded-xl bg-obsidian text-pure text-xs font-semibold hover:bg-charcoal disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer"
-                  >
-                    Agregar set
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  onclick="addSetToCart('${escapeHtml(s.id)}')"
+                  ${avail ? '' : 'disabled'}
+                  class="px-3.5 py-2 rounded-xl bg-obsidian text-pure text-xs font-semibold hover:bg-charcoal disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer"
+                >
+                  ${avail ? 'Agregar Set' : 'No disponible'}
+                </button>
               </div>
             </article>
           `;
@@ -1520,12 +1572,27 @@
     // =========================================================================
     // 10. MODALES DE DETALLE
     // =========================================================================
+    function showDetailModal() {
+      const backdrop = document.getElementById('detailModalBackdrop');
+      if (!backdrop) return;
+      backdrop.classList.remove('hidden');
+      backdrop.classList.add('flex');
+    }
+
+    function closeDetailModal() {
+      const backdrop = document.getElementById('detailModalBackdrop');
+      if (!backdrop) return;
+      backdrop.classList.add('hidden');
+      backdrop.classList.remove('flex');
+    }
+
     function openDecantDetail(id) {
       const d = decantsCatalog.find((x) => String(x.id) === String(id));
       if (!d) return;
-      const avail = d.disponible === 'SI' && d.p5 !== null;
+      const has5 = d.disponible === 'SI' && d.p5 !== null;
+      const has10 = d.disponible === 'SI' && d.p10 !== null;
 
-      document.getElementById('modalBadge').textContent = `Decant 5 ml · #${d.id} · ${d.genero}`;
+      document.getElementById('modalBadge').textContent = `Decant 5 / 10 mL · #${d.id} · ${d.genero}`;
       document.getElementById('modalTitle').textContent = d.nombre;
       document.getElementById('modalSubtitle').textContent = `${d.marca} · ${d.familia}`;
 
@@ -1555,14 +1622,24 @@
               </div>`
             : ''
         }
-        <button
-          type="button"
-          onclick="addDecantToCart('${escapeHtml(d.id)}'); closeDetailModal();"
-          ${avail ? '' : 'disabled'}
-          class="w-full py-3 rounded-xl bg-obsidian text-pure text-xs sm:text-sm font-semibold hover:bg-charcoal disabled:opacity-40 cursor-pointer"
-        >
-          ${avail ? `Agregar 5 ml · ${formatMXN(d.p5)}` : 'Agotado'}
-        </button>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          <button
+            type="button"
+            onclick="addDecantToCart('${escapeHtml(d.id)}', 5); closeDetailModal();"
+            ${has5 ? '' : 'disabled'}
+            class="w-full py-3 rounded-xl bg-obsidian text-pure text-xs sm:text-sm font-semibold hover:bg-charcoal disabled:opacity-40 cursor-pointer"
+          >
+            ${has5 ? `5 mL · ${formatMXN(d.p5)}` : '5 mL agotado'}
+          </button>
+          <button
+            type="button"
+            onclick="addDecantToCart('${escapeHtml(d.id)}', 10); closeDetailModal();"
+            ${has10 ? '' : 'disabled'}
+            class="w-full py-3 rounded-xl bg-pure border border-obsidian text-obsidian text-xs sm:text-sm font-semibold hover:bg-cream disabled:opacity-40 cursor-pointer"
+          >
+            ${has10 ? `10 mL · ${formatMXN(d.p10)}` : '10 mL no disp.'}
+          </button>
+        </div>
       `;
       showDetailModal();
     }
@@ -1572,9 +1649,9 @@
       if (!b) return;
       const avail = b.disponible === 'SI' && b.precio !== null;
 
-      document.getElementById('modalBadge').textContent = `Botella · ${b.id} · ${b.condicion}`;
+      document.getElementById('modalBadge').textContent = `Botella Completa · #${b.id} · ${b.genero}`;
       document.getElementById('modalTitle').textContent = b.nombre;
-      document.getElementById('modalSubtitle').textContent = `${b.marca} · ${b.presentacion_ml}`;
+      document.getElementById('modalSubtitle').textContent = `${b.marca} · ${b.presentacion_ml} · ${b.condicion}`;
 
       document.getElementById('modalBody').innerHTML = `
         ${
@@ -1598,7 +1675,7 @@
           ${avail ? '' : 'disabled'}
           class="w-full py-3 rounded-xl bg-obsidian text-pure text-xs sm:text-sm font-semibold hover:bg-charcoal disabled:opacity-40 cursor-pointer"
         >
-          ${avail ? `Agregar botella · ${formatMXN(b.precio)}` : 'Agotado'}
+          ${avail ? `Agregar botella · ${formatMXN(b.precio)}` : 'Agotada'}
         </button>
       `;
       showDetailModal();
@@ -1608,30 +1685,18 @@
       const s = setsCatalog.find((x) => String(x.id) === String(id));
       if (!s) return;
       const avail = s.disponible === 'SI' && s.precio_total > 0;
-      const lines = [
-        { name: s.fragancia_1, price: s.precio_1 },
-        { name: s.fragancia_2, price: s.precio_2 },
-        { name: s.fragancia_3, price: s.precio_3 }
-      ].filter((x) => x.name);
 
       document.getElementById('modalBadge').textContent = `${s.id} · ${s.presentacion}`;
       document.getElementById('modalTitle').textContent = s.nombre;
       document.getElementById('modalSubtitle').textContent = s.categoria;
 
       document.getElementById('modalBody').innerHTML = `
-        <p class="text-xs sm:text-sm text-charcoal">${escapeHtml(s.descripcion)}</p>
-        <ul class="bg-cream border border-stone rounded-xl p-3 space-y-2 text-xs">
-          ${lines
-            .map(
-              (fr) => `
-                <li class="flex items-center justify-between gap-2 pt-1.5 border-t border-stone/60 first:border-t-0 first:pt-0">
-                  <span class="font-medium text-obsidian">${escapeHtml(fr.name)} (5 ml)</span>
-                  <span class="font-semibold text-obsidian">${fr.price > 0 ? formatMXN(fr.price) : '—'}</span>
-                </li>
-              `
-            )
-            .join('')}
-        </ul>
+        ${s.descripcion ? `<p class="text-xs text-charcoal">${escapeHtml(s.descripcion)}</p>` : ''}
+        <div class="bg-cream border border-stone rounded-xl divide-y divide-stone/70 text-xs">
+          <div class="p-2.5 flex justify-between"><span>1. ${escapeHtml(s.fragancia_1)} (5 ml)</span><span class="font-semibold">${formatMXN(s.precio_1)}</span></div>
+          <div class="p-2.5 flex justify-between"><span>2. ${escapeHtml(s.fragancia_2)} (5 ml)</span><span class="font-semibold">${formatMXN(s.precio_2)}</span></div>
+          <div class="p-2.5 flex justify-between"><span>3. ${escapeHtml(s.fragancia_3)} (5 ml)</span><span class="font-semibold">${formatMXN(s.precio_3)}</span></div>
+        </div>
         <button
           type="button"
           onclick="addSetToCart('${escapeHtml(s.id)}'); closeDetailModal();"
@@ -1644,51 +1709,46 @@
       showDetailModal();
     }
 
-    function showDetailModal() {
-      const b = document.getElementById('detailModalBackdrop');
-      b?.classList.remove('hidden');
-      b?.classList.add('flex');
-    }
-
-    function closeDetailModal(e) {
-      if (e && e.target !== e.currentTarget) return;
-      const b = document.getElementById('detailModalBackdrop');
-      b?.classList.add('hidden');
-      b?.classList.remove('flex');
-    }
-
     // =========================================================================
-    // 11. CARRITO UNIFICADO Y CHECKOUT WHATSAPP
+    // 11. CARRITO UNIFICADO Y WHATSAPP
     // =========================================================================
     function loadCart() {
       const saved = readCache(CACHE_KEYS.cart);
-      cartItems = saved ? saved.filter((i) => i && i.uid && i.unitPrice > 0 && i.qty > 0) : [];
+      cartItems = saved ? saved.filter((i) => i && i.uid && i.qty > 0) : [];
     }
 
     function saveCart() {
       writeCache(CACHE_KEYS.cart, cartItems);
     }
 
-    function addItemToCart(item) {
-      const found = cartItems.find((x) => x.uid === item.uid);
-      if (found) found.qty += 1;
-      else cartItems.push({ ...item, qty: 1 });
+    function addItemToCart(newItem) {
+      const existing = cartItems.find((x) => x.uid === newItem.uid);
+      if (existing) {
+        existing.qty += 1;
+        existing.unitPrice = newItem.unitPrice;
+      } else {
+        cartItems.push({ ...newItem, qty: 1 });
+      }
       saveCart();
       renderCartUI();
-      showToast(`Agregado: ${item.name}`);
+      showToast(`Agregado: ${newItem.name} (${newItem.presentation})`);
     }
 
-    function addDecantToCart(id) {
+    function addDecantToCart(id, ml = 5) {
       const d = decantsCatalog.find((x) => String(x.id) === String(id));
-      if (!d || d.disponible !== 'SI' || d.p5 === null) return;
+      if (!d || d.disponible !== 'SI') return;
+      const chosenMl = ml === 10 ? 10 : 5;
+      const unitPrice = chosenMl === 10 ? d.p10 : d.p5;
+      if (unitPrice === null || unitPrice === undefined) return;
       addItemToCart({
-        uid: `decant_${d.id}_5ml`,
+        uid: `decant_${d.id}_${chosenMl}ml`,
         kind: 'decant',
+        ml: chosenMl,
         id: d.id,
         name: d.nombre,
         brand: d.marca,
-        presentation: 'Decant 5 ml',
-        unitPrice: d.p5
+        presentation: `Decant ${chosenMl} mL`,
+        unitPrice
       });
     }
 
@@ -1701,21 +1761,21 @@
         id: b.id,
         name: b.nombre,
         brand: b.marca,
-        presentation: `${b.presentacion_ml} · ${b.condicion}`,
+        presentation: `Botella ${b.presentacion_ml}`,
         unitPrice: b.precio
       });
     }
 
     function addSetToCart(id) {
       const s = setsCatalog.find((x) => String(x.id) === String(id));
-      if (!s || s.disponible !== 'SI' || !(s.precio_total > 0)) return;
+      if (!s || s.disponible !== 'SI' || !s.precio_total) return;
       addItemToCart({
         uid: `set_${s.id}`,
         kind: 'set',
         id: s.id,
         name: s.nombre,
-        brand: 'AromaLab Sets',
-        presentation: s.presentacion || '15 ml (3 × 5 ml)',
+        brand: 'AromaLab Set',
+        presentation: s.presentacion,
         unitPrice: s.precio_total,
         meta: {
           fragrances: [s.fragancia_1, s.fragancia_2, s.fragancia_3].filter(Boolean)
@@ -1905,7 +1965,7 @@
     window.openDecantDetail = openDecantDetail;
     window.openBottleDetail = openBottleDetail;
     window.openSetDetail = openSetDetail;
-    window.closeDetailModal = closeDetailModal;
+    window.setDecantPresentation = setDecantPresentation;
     window.addDecantToCart = addDecantToCart;
     window.addBottleToCart = addBottleToCart;
     window.addSetToCart = addSetToCart;
